@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "image": "apex-code-36gb:latest",
+  "files": [
+    "acceptance.py"
+  ],
+  "checks": {
+    "acceptance": {
+      "argv": [
+        "python",
+        "acceptance.py"
+      ],
+      "timeout": 15
+    }
+  }
+}

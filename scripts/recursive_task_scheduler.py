@@ -30,6 +30,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from scripts.agent_cards import AgentCard, AgentRegistry
 from scripts.epistemic_cache import EpistemicMemoryBus
 from scripts.car_analyzer import CARAnalyzer
 from scripts.ast_linter_tool import KarpathyASTLinter
@@ -143,6 +144,19 @@ class RecursiveTaskScheduler:
         self.router = router or CognitiveRouter()
         self.linter = KarpathyASTLinter()
         self.active_workers = 0
+        self.agents = AgentRegistry()
+        self.agents.register(AgentCard(
+            "scheduler", "RecursiveMAS Scheduler", ("orchestration",)
+        ))
+        for skill, name in (
+            ("fast_io_tokens", "I/O Boundary Specialist"),
+            ("core_algorithm", "Algorithmic Invariant Specialist"),
+            ("edge_guards", "Boundary & Constraint Verifier"),
+        ):
+            self.agents.register(
+                AgentCard(skill, name, (skill,)),
+                lambda message: self._execute_subagent_task(message.payload),
+            )
 
     async def execute_task(
         self,
@@ -283,7 +297,7 @@ class RecursiveTaskScheduler:
                 query_str = sub_task["query"]
                 cached_res, was_hit, sim = self.bus.query_or_execute(
                     query_str,
-                    lambda: self._execute_subagent_task(sub_task),
+                    lambda: self._dispatch_subagent_task(sub_task),
                     agent_id=sub_task["subagent_id"]
                 )
                 
@@ -347,6 +361,16 @@ class RecursiveTaskScheduler:
                 "expected_output": "edge_guards"
             }
         ]
+
+    def _dispatch_subagent_task(self, sub_task: Dict[str, Any]) -> Dict[str, Any]:
+        """Discover a specialist by its card and send an addressed request."""
+        skill = sub_task["expected_output"]
+        cards = self.agents.discover(skill)
+        if len(cards) != 1:
+            raise ValueError(f"Expected one specialist for {skill}, found {len(cards)}")
+        reply = self.agents.send("scheduler", cards[0].agent_id, skill, sub_task)
+        return {**reply.payload, "agent_card": cards[0].to_dict(),
+                "message_id": reply.message_id, "in_reply_to": reply.in_reply_to}
 
     def _execute_subagent_task(self, sub_task: Dict[str, Any]) -> Dict[str, Any]:
         """

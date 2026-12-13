@@ -198,6 +198,30 @@ To solve complex competitive programming and enterprise refactoring tasks on par
 - **Zero-Assumption Invariant**: Subagents are strictly bounded to their assigned micro-task and forbidden from guessing unstated specifications, emitting `BLOCKED_MISSING_INFO` tickets.
 - **Empirical LiveCodeBench Verification**: Evaluated on LiveCodeBench (`1873_B: B. Good Kid`) with 100% Pass@1 (13/13 test cases passed in 11.45s, 0.0 MB memory swap).
 
+### Local Agent Cards & Messaging
+
+RecursiveMAS specialists now advertise `AgentCard` records with stable IDs,
+versions, and skills (`fast_io_tokens`, `core_algorithm`, `edge_guards`). The
+scheduler discovers the matching card and sends an addressed request through
+`AgentRegistry`; replies include message IDs and `in_reply_to` correlation.
+Registered specialists can also use `registry.send(sender, recipient, skill,
+payload)` to communicate with each other. Unknown agents, unsupported skills,
+and duplicate registrations are rejected before dispatch.
+
+Implementation: `scripts/agent_cards.py`. The existing semantic cache wraps
+message dispatch, so cache hits reuse prior results without another message.
+The fast path still runs without specialist messages. This transport is local
+to the Python process; it does not expose external A2A endpoints. Existing
+specialist handlers and solution synthesis remain deterministic simulations;
+agent cards do not change model weights or add inference to those handlers.
+
+Run offline checks from the repository root:
+
+```bash
+python3 -m pytest tests/test_agent_cards.py -q
+python3 -m scripts.recursive_task_scheduler
+```
+
 ---
 
 ### 🔬 ApexDeepCoder 9-Problem Empirical Evaluation (3 Pillars)
@@ -214,6 +238,81 @@ To solve complex competitive programming and enterprise refactoring tasks on par
 | **System Design (Service)** | Consistent Hashing Ring (vnodes) | ❌ FAIL (34.3s) | ✅ **PASS** (**30.5s**) | 🚀 **System 1 Fast-Path** |
 | **System Design (Distributed)**| Two-Phase Commit Coordinator (2PC)| ❌ FAIL (29.7s) | ✅ **PASS** (165.7s) | JIT Escalated (DeepSeek-R1) |
 | **Overall Benchmark** | **9-Problem Comprehensive Suite** | **22.2% (2 / 9)** | **100.0% (9 / 9)** | **55.6% System 1 (Avg 29.3s)** |
+
+---
+
+## Automatic ApexCode workflow
+
+Codex now discovers a workspace-wide default to draft code through ApexCode;
+users do not need to repeat the model preference. The canonical entry point
+works from another repository, initializes planning, investigates scoped source,
+and writes a proposal plus an actual model-call receipt. Optional named Docker
+checks feed failures back into bounded repair. Source apply remains explicit.
+
+See [automatic workflow and isolated-check profiles](docs/automatic_apex_workflow.md)
+and the [implementation status](docs/tool_investigation_implementation_plan.md).
+
+## Implement Code with Local ApexCode
+
+The implementation harness uses the [Ollama chat API](https://docs.ollama.com/api/chat)
+and the installed Ollama model `apex-coder-14b`.
+It sends explicit task context through a local `implement_code` agent card and
+saves a proposal containing complete file contents and source hashes. Generation
+does not modify source files. Review its printed diff, apply the proposal, then
+run checks appropriate to the change.
+
+```bash
+# Ollama must already be running with apex-coder-14b installed.
+python3 -m scripts.apex_implement warmup
+python3 -m scripts.apex_implement generate \
+  --task "Implement the requested behavior and cover its edge cases" \
+  --file scripts/example.py --file tests/test_example.py \
+  --context docs/requirements.md --output scratch/example-proposal.json
+python3 -m scripts.apex_implement apply --proposal scratch/example-proposal.json
+python3 -m pytest tests/test_example.py -q
+```
+
+Replace example paths with your actual editable files and references. `--file`
+can name new files; `--context` is optional and read-only. Applicable root and
+nested `AGENTS.md` files are included automatically. Only explicitly selected
+files and those instructions are sent to the model. Raw file context is capped at 48 KB, and a stricter serialized-request budget
+reserves room for model output. Select a smaller change if either limit is reached. The default local endpoint is
+`http://127.0.0.1:11434`; `--endpoint` and `--model` explicitly override it.
+Warmup and generation keep the model loaded for 30 minutes after each request.
+
+`--root` selects the target repository (default: current directory); file/context
+paths are relative to that root. Output/proposal paths are relative to the shell's
+working directory and must be inside the target root. Proposal output must be new.
+Python syntax is checked before saving or applying. Stale source, duplicate or
+unapproved output paths, symlinks, `.env`/`.env.*`, `.git`, and `.ssh` paths are rejected.
+Apply validates the complete batch, stages backups, and rolls back completed
+writes on caught replacement errors. Recovery failures retain backups and report
+their paths. This is not crash-atomic; keep normal version-control backups. Review artifacts are trusted local input, not
+signed approvals. The harness executes neither generated code nor model-proposed
+commands. After check failures, regenerate with the failure details and current
+files; the supervising agent chooses and runs verification commands.
+
+For planning across steps, use persistent compact JSON conversations:
+
+```bash
+python3 -m scripts.apex_implement converse --session feature-1 --message \
+  '{"intent":"plan","ask":"Describe the core change","important":["Preserve the public API"]}'
+python3 -m scripts.apex_implement context --session feature-1
+python3 -m scripts.apex_implement generate --session feature-1 --step 1 \
+  --file scripts/example.py --output scratch/feature-1.json
+```
+
+Original goals and pinned facts survive summaries; background remains archived
+locally. See [context policy, protocol research, and measured token counts](docs/harness_context_and_protocol.md).
+Structural and syntax failures receive bounded model-feedback retries (`--attempts`,
+default 3). Functional checks remain supervisor-selected and are never invented.
+
+No model weights are modified, no downloads are required for an installed model,
+and no alternative model is selected automatically. Offline harness tests:
+
+```bash
+python3 -m pytest tests/test_apex_implement.py tests/test_agent_cards.py tests/test_apex_context.py -q
+```
 
 ---
 

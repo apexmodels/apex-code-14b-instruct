@@ -40,5 +40,6 @@ dev = [
 ]
 
 [project.scripts]
+apex-implement = "scripts.apex_implement:main"
 apex-serve = "scripts.run_speculative_server:main"
 apex-bench = "scripts.benchmark_throughput:main"
