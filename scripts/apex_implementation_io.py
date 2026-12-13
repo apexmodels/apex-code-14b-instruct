@@ -49,12 +49,15 @@ def snapshot(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def validate_files(root: Path, files: object, allowed: list[str]) -> list[dict]:
+def validate_files(
+    root: Path, files: object, allowed: list[str], *, symbols=None, originals=None
+) -> list[dict]:
     """Validate the entire generated batch before touching source files."""
     if not isinstance(files, list) or not files:
         raise ValueError("Expected a nonempty files array")
     seen = set()
-    total = 0
+    total = expanded_size = 0
+    expanded = []
     for file in files:
         if not isinstance(file, dict) or set(file) != {"path", "content"}:
             raise ValueError("File entries require exactly path and content")
@@ -74,9 +77,17 @@ def validate_files(root: Path, files: object, allowed: list[str]) -> list[dict]:
         total += len(content.encode("utf-8"))
         if total > MAX_BYTES or "\0" in content:
             raise ValueError("Generated content is oversized or contains NULs")
+        if symbols and relative in symbols:
+            from scripts.apex_symbol_edit import replace_symbol
+
+            content = replace_symbol(originals[relative], symbols[relative], content)
+        expanded_size += len(content.encode("utf-8"))
+        if expanded_size > MAX_BYTES:
+            raise ValueError("Reconstructed files exceed the proposal size budget")
         if path.suffix == ".py":
             compile(content, relative, "exec")
-    return files
+        expanded.append({"path": relative, "content": content})
+    return expanded
 
 
 def apply_proposal(root: Path, proposal: dict) -> list[str]:

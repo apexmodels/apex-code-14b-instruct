@@ -9,6 +9,9 @@ Acceptance files are supervisor-defined and are not editable model outputs.
 | `parsing` | `parser.py` | none | Seven parsing/error cases |
 | `cross_file` | `consumer.py` | `api.py` | Three API compatibility cases |
 | `missing_import` | `stats.py` | none | Four numerical/error cases |
+| `receipt_window` | `window.py` | none | Seven expiry boundary and validation cases |
+
+Run all cases with `python3 scripts/apex_reliability_eval.py --output scratch/reliability-run-01`. The suite also includes the large-file Telegram help fixture.
 
 Copy one fixture directory to a fresh ignored `scratch/` directory, then invoke
 `scripts/apex_work.py` with that copy as `--root`, the listed editable `--file`,

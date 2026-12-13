@@ -294,6 +294,7 @@ def run_work(
     model,
     max_steps=16,
     mode="investigate",
+    symbols=None,
 ):
     """Return an audited proposal or a blocker; never silently substitute a model."""
     if type(max_steps) is not int or not 1 <= max_steps <= 32:
@@ -354,6 +355,7 @@ def run_work(
             "endpoint": endpoint,
             "model": model,
             "mode": mode,
+            **({"symbols": symbols} if symbols else {}),
         }
     )
     baseline = {p: snapshot(safe_path(root, p)) for p in files}
@@ -422,7 +424,10 @@ def run_work(
                     record.save()
                 if mode == "direct" and not run["investigated"]:
                     for name in list(dict.fromkeys(files + contexts)):
-                        if not safe_path(root, name).exists():
+                        if (
+                            name in (symbols or {})
+                            or not safe_path(root, name).exists()
+                        ):
                             continue
                         request = validate_action(
                             {
@@ -483,6 +488,7 @@ def run_work(
                             "investigation_summary": run["summary"],
                             "evidence_refs": run["observations"],
                         },
+                        symbols=symbols,
                     )
                 _fresh(root, run, store, session, run["context_revision"])
                 if not any(
@@ -508,13 +514,19 @@ def run_work(
                     evidence_refs=run["observations"],
                     model_calls=prior_calls + calls,
                 )
+                if symbols:
+                    result["edit_symbols"] = dict(symbols)
                 with receipt_path.open("x", encoding="utf-8") as stream:
                     stream.write(compact_json(result) + "\n")
                 if diff.getvalue():
                     print(diff.getvalue(), file=sys.stderr, end="")
             except (OSError, ValueError, SyntaxError) as error:
                 run["status"] = "blocked"
-                result.update(suggested_response=str(error), run_id=run["run_id"])
+                result.update(
+                    suggested_response=str(error),
+                    run_id=run["run_id"],
+                    model_calls=prior_calls + calls,
+                )
             finally:
                 run["spent_sec"] = prior_spent + time.monotonic() - invocation_start
                 run["model_calls"] = prior_calls + calls

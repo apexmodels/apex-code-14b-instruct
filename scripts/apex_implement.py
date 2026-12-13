@@ -37,6 +37,8 @@ from scripts.apex_implementation_client import (
     converse_packet,
 )
 
+from scripts.apex_symbol_edit import parse_symbol_targets, project
+
 MAX_CONTEXT_BYTES = 48000
 
 
@@ -82,12 +84,17 @@ def generate_proposal(
     model=DEFAULT_MODEL,
     attempts: int = 3,
     memory: dict | None = None,
+    symbols: dict[str, str] | None = None,
+    repair: dict | None = None,
 ) -> dict:
     root = Path(root).resolve(strict=True)
     if type(attempts) is not int or not 1 <= attempts <= 5:
         raise ValueError("Attempts must be between 1 and 5")
     if not task.strip() or not files or len(set(files)) != len(files):
         raise ValueError("Require a task and unique editable file paths")
+    symbols = parse_symbol_targets(
+        [f"{p}:{s}" for p, s in (symbols or {}).items()], files
+    )
     for name in files + contexts:
         safe_path(root, name)
     # Include applicable repository instructions as references, without a scan.
@@ -106,19 +113,38 @@ def generate_proposal(
 
     originals, hashes, context = {}, {}, []
     size = len(task.encode("utf-8"))
+    original_bytes = 0
     for name in references:
         path = safe_path(root, name)
         if not path.exists():
-            if name not in files:
+            if name not in files or name in symbols:
                 raise ValueError(f"Missing reference file: {name}")
             data = None
         else:
+            limit = (
+                max(0, MAX_BYTES - original_bytes)
+                if name in symbols
+                else MAX_CONTEXT_BYTES
+            )
             with path.open("rb") as stream:
-                data = stream.read(MAX_CONTEXT_BYTES + 1)
-            size += len(data)
-            if size > MAX_CONTEXT_BYTES:
-                raise ValueError("Context exceeds 48000 bytes; select fewer files")
+                data = stream.read(limit + 1)
+            if len(data) > limit:
+                if name in symbols:
+                    raise ValueError(
+                        "Symbol edit originals exceed the proposal size budget"
+                    )
+                raise ValueError(
+                    f"Context exceeds the input limit for {name}; select a smaller input or use --edit-symbol"
+                )
+            if name in files:
+                original_bytes += len(data)
         content = data.decode("utf-8") if data is not None else None
+        excerpt = project(content, symbols[name]) if name in symbols else content
+        size += len(excerpt.encode("utf-8")) if excerpt is not None else 0
+        if size > MAX_CONTEXT_BYTES:
+            raise ValueError(
+                "Context exceeds 48000 bytes; select fewer files or use --edit-symbol"
+            )
         if name in files:
             originals[name] = content or ""
             hashes[name] = (
@@ -127,8 +153,9 @@ def generate_proposal(
         context.append(
             {
                 "path": name,
-                "content": content,
+                "content": excerpt,
                 "editable": name in files,
+                **({"edit_symbol": symbols[name]} if name in symbols else {}),
                 "instructions": name in instructions,
             }
         )
@@ -137,9 +164,12 @@ def generate_proposal(
 
     if memory:
         context.append({"planning_memory": memory})
+    if repair:
+        context.append({"repair_context": repair})
     registry = implementation_registry(endpoint, model)
     (card,) = registry.discover("implement_code")
     feedback = ""
+    rejected = set()
     for attempt in range(attempts):
         try:
             reply = registry.send(
@@ -157,9 +187,24 @@ def generate_proposal(
             failure = error
         else:
             try:
-                generated = validate_files(root, reply.payload["files"], files)
+                batch = reply.payload["files"]
+                generated = validate_files(
+                    root,
+                    batch,
+                    files,
+                    symbols=symbols,
+                    originals=originals,
+                )
             except (ValueError, SyntaxError) as error:
                 failure = error
+                fingerprint = hashlib.sha256(
+                    json.dumps(batch, sort_keys=True).encode()
+                ).hexdigest()
+                if fingerprint in rejected:
+                    raise ValueError(
+                        f"ApexCode repeated a rejected draft after {attempt + 1} attempts: {failure}"
+                    ) from failure
+                rejected.add(fingerprint)
             else:
                 break
         feedback = (
@@ -167,8 +212,14 @@ def generate_proposal(
             + type(failure).__name__
             + ": "
             + str(failure)[:1200]
-            + "\nReturn complete corrected files for the original ask only."
+            + "\nReturn corrected source for the original ask and the same edit scope."
         )
+        if isinstance(failure, SyntaxError):
+            if failure.text:
+                feedback += (
+                    f"\nRejected line {failure.lineno}: {failure.text.strip()[:240]}"
+                )
+            feedback += "\nCheck indentation, matching delimiters, and that every definition is complete."
         print(f"ApexCode attempt {attempt + 1} rejected: {failure}", file=sys.stderr)
     else:
         raise ValueError(f"No valid proposal after {attempts} attempts: {failure}")
@@ -292,6 +343,9 @@ def main(argv=None) -> int:
         "--context", action="append", default=[], help="Contexts for processing"
     )
     generate_parser.add_argument(
+        "--edit-symbol", action="append", default=[], metavar="FILE:NAME"
+    )
+    generate_parser.add_argument(
         "--output", type=Path, required=True, help="Output file path"
     )
     generate_parser.add_argument(
@@ -379,6 +433,7 @@ def main(argv=None) -> int:
                 model=args.model,
                 attempts=args.attempts,
                 memory=memory,
+                symbols=parse_symbol_targets(args.edit_symbol, args.file),
             )
             print(f"Proposal generated and saved to {args.output}.")
 

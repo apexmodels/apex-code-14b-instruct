@@ -335,11 +335,12 @@ def test_invalid_python_gets_bounded_model_repair(tmp_path, monkeypatch):
     )
     assert len(calls) == 2
     assert "SyntaxError" in calls[1]
+    assert "Rejected line 1: broken(" in calls[1]
     assert doc["changes"][0]["content"] == "value = 1\n"
     assert not (tmp_path / "a.py").exists()
 
 
-def test_repairs_stop_at_configured_limit(tmp_path, monkeypatch):
+def test_duplicate_invalid_draft_stops_before_retry_budget(tmp_path, monkeypatch):
     calls = []
 
     def generate(task, *args):
@@ -347,9 +348,9 @@ def test_repairs_stop_at_configured_limit(tmp_path, monkeypatch):
         return [{"path": "a.py", "content": "broken("}]
 
     monkeypatch.setattr(harness, "generate_files", generate)
-    with pytest.raises(ValueError, match="2 attempts"):
+    with pytest.raises(ValueError, match="repeated a rejected draft after 2 attempts"):
         harness.generate_proposal(
-            tmp_path, "Implement", ["a.py"], [], tmp_path / "proposal.json", attempts=2
+            tmp_path, "Implement", ["a.py"], [], tmp_path / "proposal.json", attempts=3
         )
     assert len(calls) == 2
     assert not (tmp_path / "proposal.json").exists()
@@ -405,3 +406,69 @@ def test_rollback_failure_keeps_recovery_backup(tmp_path, monkeypatch):
     (backup,) = list(tmp_path.glob(".apex-backup-*"))
     assert backup.read_text() == "value = 0\n"
     assert (tmp_path / "b.py").read_text() == "value = 0\n"
+
+
+def test_large_symbol_edit_leaves_unselected_bytes_intact(tmp_path, monkeypatch):
+    padding = "# SENSITIVE-TO-SCOPE\r\n" * 3000
+    before = (
+        padding + "class Bot:\r\n    @(\r\n        staticmethod\r\n    )\r\n"
+        "    async def guard():\r\n        return False\r\n\r\n    untouched = 1"
+    )
+    path = tmp_path / "bot.py"
+    path.write_bytes(before.encode())
+
+    def draft(task, context, allowed, *args):
+        assert allowed == ["bot.py"]
+        entry = context[0]
+        assert entry["edit_symbol"] == "Bot.guard"
+        assert "SENSITIVE-TO-SCOPE" not in entry["content"]
+        assert entry["content"].startswith("    @(\r\n")
+        return [
+            {"path": "bot.py", "content": entry["content"].replace("False", "True")}
+        ]
+
+    monkeypatch.setattr(harness, "generate_files", draft)
+    candidate = harness.generate_proposal(
+        tmp_path,
+        "Fix guard",
+        ["bot.py"],
+        [],
+        tmp_path / "proposal.json",
+        symbols={"bot.py": "Bot.guard"},
+    )
+    assert path.read_bytes() == before.encode()
+    harness.apply_proposal(tmp_path, candidate)
+    assert path.read_bytes() == before.replace("False", "True").encode()
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "    def wrong(self): pass",
+        "    async def guard(self): pass",
+        "    def guard(self): pass\n    other = True",
+        "    def guard(self): pass\nother = True",
+        "def guard(self): pass",
+    ],
+)
+def test_symbol_edit_rejects_scope_escape(tmp_path, monkeypatch, replacement):
+    path = tmp_path / "bot.py"
+    baseline = "class Bot:\n    def guard(self): pass\n"
+    path.write_text(baseline)
+    monkeypatch.setattr(
+        harness,
+        "generate_files",
+        lambda *args: [{"path": "bot.py", "content": replacement}],
+    )
+    output = tmp_path / "candidate.json"
+    with pytest.raises(ValueError, match="repeated a rejected draft"):
+        harness.generate_proposal(
+            tmp_path,
+            "Fix guard",
+            ["bot.py"],
+            [],
+            output,
+            symbols={"bot.py": "Bot.guard"},
+        )
+    assert not output.exists()
+    assert path.read_text() == baseline

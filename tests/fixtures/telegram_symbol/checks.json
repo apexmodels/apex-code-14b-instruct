@@ -1,0 +1,1 @@
+{"version": 1, "image": "apex-code-36gb:latest", "files": ["acceptance.py"], "checks": {"telegram_command_inventory_and_owner_permissions": {"argv": ["python", "acceptance.py"]}}}

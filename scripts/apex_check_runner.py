@@ -322,14 +322,33 @@ def run_checks(
     return report
 
 
+def _edit_fingerprint(proposal):
+    edits = sorted(
+        (change["path"], change["content"]) for change in proposal["changes"]
+    )
+    return hashlib.sha256(compact_json(edits).encode()).hexdigest()
+
+
 def verify_and_repair(
-    root, result, profile, source_paths, files, contexts, endpoint, model, max_repairs=2
+    root,
+    result,
+    profile,
+    source_paths,
+    files,
+    contexts,
+    endpoint,
+    model,
+    max_repairs=2,
+    *,
+    symbols=None,
+    requirements=(),
 ):
     """Use only observed check failures for bounded, explicitly audited repairs."""
     import io
     from contextlib import redirect_stdout
     from scripts.apex_implement import generate_proposal
     from scripts.apex_model_audit import capture_model_calls, model_deadline
+    from scripts.apex_symbol_edit import project
 
     if type(max_repairs) is not int or not 0 <= max_repairs <= 3:
         raise ValueError("max_repairs must be between zero and three")
@@ -337,6 +356,8 @@ def verify_and_repair(
     root = Path(root).resolve(strict=True)
     deadline = time.monotonic() + max(0, 900 - result.get("elapsed_sec", 0))
     original = Path(result["proposal"])
+    checked_edits = set()
+    symbols = symbols or {}
     for attempt in range(max_repairs + 1):
         proposal_path = Path(result["proposal"])
         with proposal_path.open("rb") as stream:
@@ -353,6 +374,7 @@ def verify_and_repair(
                 "status": "blocked",
                 "suggested_response": "Work time budget exhausted",
             }
+        checked_edits.add(_edit_fingerprint(proposal))
         report = run_checks(
             root,
             proposal,
@@ -375,19 +397,31 @@ def verify_and_repair(
         if report["status"] in {"ready_to_apply", "blocked"} or attempt == max_repairs:
             return result
         failures = []
-        for check in report["checks"]:
-            if check["status"] != "passed":
-                log = safe_path(root, str(Path(check["log"]).relative_to(root)))
-                with log.open("rb") as stream:
-                    excerpt = stream.read(4000).decode("utf-8", errors="replace")
-                failures.append(
-                    {
-                        "check_id": check["check_id"],
-                        "exit_code": check["exit_code"],
-                        "reason": check["reason"],
-                        "output_excerpt": excerpt,
-                    }
-                )
+        failed_checks = [
+            check for check in report["checks"] if check["status"] != "passed"
+        ]
+        excerpt_limit = min(4000, 6000 // max(1, len(failed_checks)))
+        for check in failed_checks:
+            log = safe_path(root, str(Path(check["log"]).relative_to(root)))
+            with log.open("rb") as stream:
+                data = stream.read(excerpt_limit + 1)
+                if len(data) > excerpt_limit:
+                    head_size = excerpt_limit // 3
+                    stream.seek(-(excerpt_limit - head_size), os.SEEK_END)
+                    data = (
+                        data[:head_size]
+                        + b"\n[omitted middle of check log]\n"
+                        + stream.read(excerpt_limit - head_size)
+                    )
+            excerpt = data.decode("utf-8", errors="replace")
+            failures.append(
+                {
+                    "check_id": check["check_id"],
+                    "exit_code": check["exit_code"],
+                    "reason": check["reason"],
+                    "output_excerpt": excerpt,
+                }
+            )
         next_proposal = original.with_name(
             original.stem + f".repair-{attempt + 1}" + original.suffix
         )
@@ -400,28 +434,49 @@ def verify_and_repair(
                 raise ValueError(
                     "Repair artifacts cannot overwrite source or acceptance files"
                 )
-        with (
-            capture_model_calls() as calls,
-            model_deadline(max(0, deadline - time.monotonic())),
-        ):
-            with redirect_stdout(io.StringIO()):
-                generate_proposal(
-                    root,
-                    proposal["task"],
-                    files,
-                    contexts,
-                    next_proposal,
-                    endpoint,
-                    model,
-                    memory={
-                        "intent": "repair",
-                        "ask": proposal["task"],
-                        "observed_check_failures": failures,
-                        "candidate_files": proposal["changes"],
-                    },
-                )
+        try:
+            with (
+                capture_model_calls() as calls,
+                model_deadline(max(0, deadline - time.monotonic())),
+            ):
+                with redirect_stdout(io.StringIO()):
+                    repaired = generate_proposal(
+                        root,
+                        proposal["task"],
+                        files,
+                        contexts,
+                        next_proposal,
+                        endpoint,
+                        model,
+                        repair={
+                            "pinned_requirements": list(requirements),
+                            "observed_check_failures": failures,
+                            "candidate_files": [
+                                {
+                                    "path": change["path"],
+                                    "content": (
+                                        project(
+                                            change["content"], symbols[change["path"]]
+                                        )
+                                        if change["path"] in symbols
+                                        else change["content"]
+                                    ),
+                                }
+                                for change in proposal["changes"]
+                            ],
+                        },
+                        symbols=symbols,
+                    )
+        except (OSError, ValueError) as error:
+            return {
+                **result,
+                "suggested_response": f"ApexCode could not produce a valid repair: {error}",
+                "model_calls": result["model_calls"] + calls,
+            }
         if not calls:
             raise ValueError("No ApexCode repair invocation was recorded")
+        previous = result
+        duplicate = _edit_fingerprint(repaired) in checked_edits
         result = {
             **result,
             "status": "proposed",
@@ -431,6 +486,23 @@ def verify_and_repair(
             "receipt": str(next_receipt),
             "model_calls": result["model_calls"] + calls,
         }
+        if duplicate:
+            reason = "ApexCode repeated a failed edit; stopped without rerunning checks"
+            rejected = {
+                **result,
+                "status": "failed",
+                "intent": "verify",
+                "verification": None,
+                "suggested_response": reason,
+            }
+            with next_receipt.open("x", encoding="utf-8") as stream:
+                stream.write(compact_json(rejected) + "\n")
+            return {
+                **previous,
+                "suggested_response": reason,
+                "model_calls": result["model_calls"],
+                "rejected_repair_receipt": str(next_receipt),
+            }
         with next_receipt.open("x", encoding="utf-8") as stream:
             stream.write(compact_json(result) + "\n")
     return result

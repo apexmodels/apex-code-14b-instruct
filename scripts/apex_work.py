@@ -16,6 +16,7 @@ from scripts.apex_context import compact_json  # noqa: E402
 from scripts.apex_check_runner import validate_profile, verify_and_repair, same_input  # noqa: E402
 from scripts.apex_implement import artifact_path  # noqa: E402
 from scripts.apex_repository_tools import RepositoryTools  # noqa: E402
+from scripts.apex_symbol_edit import parse_symbol_targets  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -23,6 +24,13 @@ def main(argv=None) -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="Root directory")
     parser.add_argument("--task", required=True, help="Task to perform")
     parser.add_argument("--file", action="append", required=True, help="Editable paths")
+    parser.add_argument(
+        "--edit-symbol",
+        action="append",
+        default=[],
+        metavar="FILE:NAME",
+        help="Send only one qualified Python definition per selected file",
+    )
     parser.add_argument("--scope", action="append", default=[], help="Scopes")
     parser.add_argument("--context", action="append", default=[], help="Contexts")
     parser.add_argument(
@@ -58,6 +66,7 @@ def main(argv=None) -> int:
     try:
         profile = None
         root = args.root.resolve(strict=True)
+        symbols = parse_symbol_targets(args.edit_symbol, args.file)
         if args.check_profile:
             profile_path = artifact_path(root, args.check_profile)
             if any(
@@ -90,6 +99,7 @@ def main(argv=None) -> int:
             model=args.model,
             max_steps=args.max_steps,
             mode=args.mode,
+            symbols=symbols,
         )
 
         if result["status"] == "proposed" and profile is not None:
@@ -111,6 +121,8 @@ def main(argv=None) -> int:
                 args.endpoint,
                 args.model,
                 args.max_repairs,
+                symbols=symbols,
+                requirements=args.important,
             )
             checkpoint_verification(root, result)
         print(compact_json(result))
